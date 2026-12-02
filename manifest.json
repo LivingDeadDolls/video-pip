@@ -1,0 +1,30 @@
+{
+  "manifest_version": 3,
+  "name": "Video PiP",
+  "version": "2.6",
+  "description": "YouTube / Netflix の動画を最前面の小窓で再生する",
+  "permissions": ["activeTab", "scripting", "storage"],
+  "background": { "service_worker": "background.js" },
+  "content_scripts": [
+    {
+      "matches": ["https://www.netflix.com/*", "https://www.youtube.com/*"],
+      "js": ["pip.js", "button.js"]
+    },
+    {
+      "matches": ["https://www.netflix.com/*"],
+      "js": ["netflix.js"]
+    },
+    {
+      "matches": ["https://www.netflix.com/*"],
+      "js": ["netflix-main.js"],
+      "world": "MAIN"
+    }
+  ],
+  "action": { "default_title": "Video PiP", "default_popup": "popup.html" },
+  "commands": {
+    "toggle-pip": {
+      "description": "小窓で再生 / 戻す",
+      "suggested_key": { "default": "Alt+P", "mac": "Alt+P" }
+    }
+  }
+}
