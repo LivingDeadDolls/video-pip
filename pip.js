@@ -5,17 +5,32 @@ async function togglePip() {
   if (window.documentPictureInPicture?.window) return documentPictureInPicture.window.close();
   if (document.pictureInPictureElement) return document.exitPictureInPicture();
 
-  const videos = [...document.querySelectorAll("video")].filter((v) => v.readyState > 0);
-  if (videos.length === 0) return;
-  // Pick the biggest video (skips ad previews / thumbnails).
-  const video = videos.reduce((a, b) =>
-    a.clientWidth * a.clientHeight >= b.clientWidth * b.clientHeight ? a : b
-  );
+  // Netflix's "Play" screen (autoplay was blocked): nothing is loaded yet, so press it.
+  findBlockedPlay()?.click();
 
-  if (window.documentPictureInPicture && findPlayerBox(video)) return openWithSubtitles(video);
+  const video = pickVideo();
+  // Netflix: always the subtitle-capable PiP, opened right away while the user's click still counts.
+  // If the player isn't ready yet, the window starts empty and pulls the video in once it plays.
+  if (location.hostname.endsWith("netflix.com") && window.documentPictureInPicture) {
+    return openWithSubtitles(video);
+  }
+  if (!video) return;
 
   video.removeAttribute("disablePictureInPicture"); // Netflix blocks PiP with this
   await video.requestPictureInPicture();
+}
+
+// The biggest loaded video (skips ad previews / thumbnails), or undefined.
+function pickVideo() {
+  const videos = [...document.querySelectorAll("video")].filter((v) => v.readyState > 0);
+  return videos.length
+    ? videos.reduce((a, b) => (a.clientWidth * a.clientHeight >= b.clientWidth * b.clientHeight ? a : b))
+    : undefined;
+}
+
+// Netflix's big "Play" button shown when the browser blocked autoplay (it stays in the main page).
+function findBlockedPlay() {
+  return document.querySelector('[data-uia="player-blocked-play"], .watch-video button[aria-label="Play"]');
 }
 
 // The smallest element holding both the video and Netflix's subtitles, or null.
@@ -27,11 +42,9 @@ function findPlayerBox(video) {
 }
 
 // Netflix draws subtitles as page elements, not into the video, so plain video PiP cannot show them.
-// Move the player box (video + subtitles) into a Document PiP window.
+// Move the player box (video + subtitles) into a Document PiP window. video may be undefined.
 async function openWithSubtitles(video) {
-  if (!findPlayerBox(video)) return;
-
-  const ratio = video.videoWidth && video.videoHeight ? video.videoHeight / video.videoWidth : 9 / 16;
+  const ratio = video?.videoWidth && video.videoHeight ? video.videoHeight / video.videoWidth : 9 / 16;
   const pip = await documentPictureInPicture.requestWindow({ width: 640, height: Math.round(640 * ratio) });
 
   // Copy the page's styles so the subtitles keep Netflix's own look.
@@ -55,6 +68,7 @@ async function openWithSubtitles(video) {
   fit.textContent = `
     html, body { margin: 0; height: 100%; background: #000; overflow: hidden; cursor: pointer; }
     video { width: 100% !important; height: 100% !important; object-fit: contain; }
+    video:not([data-vpip-current]) { display: none !important; }
     .player-timedtext { position: absolute !important; inset: auto 0 6% 0 !important; width: auto !important;
       height: auto !important; transform: none !important; text-align: center !important;
       font-size: max(12px, 5.5vh) !important; line-height: 1.3 !important; }
@@ -87,9 +101,12 @@ async function openWithSubtitles(video) {
   };
 
   const moveIn = (v) => {
-    const box = findPlayerBox(v);
-    if (!box) return;
+    // Put the old box back first: Netflix may keep using the subtitle element that went into PiP with it.
     putBack();
+    // No subtitles found: still move the video itself rather than leave it playing in the page.
+    const box = findPlayerBox(v) ?? v.parentElement;
+    current.video?.removeAttribute("data-vpip-current");
+    v.setAttribute("data-vpip-current", ""); // the box may also hold an old video; CSS hides it
     const wasPlaying = !v.paused;
     current.video = v;
     current.box = box;
@@ -101,15 +118,31 @@ async function openWithSubtitles(video) {
     if (wasPlaying) v.play();
   };
 
-  moveIn(video);
+  if (video) moveIn(video);
   const stopBar = addControlBar(pip, () => current.video);
 
-  // Next episode: Netflix builds a new player in the page. Pull the new one into PiP too.
+  // Rule: whenever nothing plays inside PiP but a video plays in the page, pull that video in.
+  // Covers the first start from the "Play" screen, the next episode, and Netflix moving our video back
+  // into the page when play is pressed. Only playing videos are pulled and only while PiP is idle, so
+  // a paused leftover/preloaded video never ping-pongs with the PiP one.
+  // "Playing" means the time actually moves: after a long pause Netflix drops the old video, which
+  // then reports not-paused when play is pressed but never advances, while the real one plays in the page.
+  let waitedForSubs = 0;
+  let lastPipTime;
   const follow = setInterval(() => {
     if (!location.pathname.startsWith("/watch")) return; // don't grab trailers on the browse page
-    const v = [...document.querySelectorAll("video")].find((x) => x.readyState > 0);
-    if (v && v !== current.video) moveIn(v);
-  }, 1000);
+    const t = current.video?.currentTime;
+    const advancing = t !== lastPipTime;
+    lastPipTime = t;
+    const pipPlaying =
+      current.video && pip.document.contains(current.video) && !current.video.paused && advancing;
+    if (pipPlaying) return;
+    const v = [...document.querySelectorAll("video")].find((x) => x.readyState > 0 && !x.paused);
+    if (!v) return;
+    if (!findPlayerBox(v) && waitedForSubs++ < 10) return; // give Netflix up to 5 s to add subtitles
+    waitedForSubs = 0;
+    moveIn(v);
+  }, 500);
 
   pip.addEventListener("pagehide", () => {
     clearInterval(follow);
@@ -127,9 +160,10 @@ function netflixCommand(cmd, value) {
 // Moving the video into PiP pauses it without Netflix noticing, so Netflix's own paused state can be
 // wrong. Decide from the video itself, then tell both Netflix and the video.
 function togglePlay(video) {
-  if (video.paused) {
+  if (!video || video.paused) {
+    findBlockedPlay()?.click(); // Netflix waiting on its own "Play" screen
     netflixCommand("play");
-    video.play().catch(() => {});
+    video?.play().catch(() => {});
   } else {
     netflixCommand("pause");
     video.pause();
@@ -208,6 +242,7 @@ function addControlBar(pip, getVideo) {
   button("⏭", "次のエピソード", () => typeof nextEpisode === "function" && nextEpisode());
   const mute = button("", "ミュート", () => {
     const v = getVideo();
+    if (!v) return;
     setVolume(v, v.volume || 1, !v.muted && v.volume > 0); // unmuting from 0 restores full volume
   });
   let shownMuted;
@@ -218,7 +253,7 @@ function addControlBar(pip, getVideo) {
   volume.max = 1;
   volume.step = 0.05;
   volume.title = "音量";
-  volume.addEventListener("input", () => setVolume(getVideo(), +volume.value, +volume.value === 0));
+  volume.addEventListener("input", () => getVideo() && setVolume(getVideo(), +volume.value, +volume.value === 0));
   bar.append(volume);
   const seek = doc.createElement("input");
   seek.type = "range";
@@ -236,7 +271,7 @@ function addControlBar(pip, getVideo) {
   // Show the bar only while the mouse is moving over the window, or while paused.
   let mouseActive = false;
   let hideTimer;
-  const refresh = () => doc.body.classList.toggle("vpip-show", mouseActive || getVideo().paused);
+  const refresh = () => doc.body.classList.toggle("vpip-show", mouseActive || !!getVideo()?.paused);
   const setMouse = (on) => {
     mouseActive = on;
     clearTimeout(hideTimer);
@@ -248,14 +283,16 @@ function addControlBar(pip, getVideo) {
 
   const update = () => {
     const video = getVideo();
+    if (!video) return; // PiP opened before the player was ready
     play.textContent = video.paused ? "▶" : "❚❚";
     const muted = video.muted || video.volume === 0;
     if (muted !== shownMuted) mute.replaceChildren(speakerIcon(doc, (shownMuted = muted)));
-    if (doc.activeElement !== volume) volume.value = muted ? 0 : video.volume;
+    if (!volume.matches(":active")) volume.value = muted ? 0 : video.volume;
     refresh();
     const duration = Number.isFinite(video.duration) ? video.duration : 0;
     seek.max = Math.floor(duration);
-    if (doc.activeElement !== seek) seek.value = Math.floor(video.currentTime);
+    // Skip only while being dragged (:active). Focus stays after a click, so checking focus froze the bar.
+    if (!seek.matches(":active")) seek.value = Math.floor(video.currentTime);
     time.textContent = `${formatTime(video.currentTime)} / ${formatTime(duration)}`;
   };
   update();

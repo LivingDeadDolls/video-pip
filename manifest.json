@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "Video PiP",
-  "version": "2.6",
+  "version": "3.4",
   "description": "YouTube / Netflix の動画を最前面の小窓で再生する",
   "permissions": ["activeTab", "scripting", "storage"],
   "background": { "service_worker": "background.js" },

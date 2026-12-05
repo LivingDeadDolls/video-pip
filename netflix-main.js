@@ -2,6 +2,7 @@
 // Receives commands from the PiP control bar (pip.js) via window.postMessage.
 window.addEventListener("message", (e) => {
   if (e.source !== window || !e.data?.vpip) return;
+  if (e.data.vpip === "press") return pressInPip();
   const vp = window.netflix?.appContext?.state?.playerApp?.getAPI?.().videoPlayer;
   const ids = vp?.getAllPlayerSessionIds() ?? [];
   // Billboard trailers also have sessions; the episode's id starts with "watch".
@@ -15,3 +16,23 @@ window.addEventListener("message", (e) => {
   if (cmd === "seekBy") player.seek(player.getCurrentTime() + value);
   if (cmd === "seekTo") player.seek(value);
 });
+
+// Clicks inside the PiP window never reach Netflix's (React) event listener in the main page,
+// so call the button's React onClick directly. React props are only visible from this world.
+function pressInPip() {
+  const el = window.documentPictureInPicture?.window?.document.querySelector("[data-vpip-press]");
+  if (!el) return;
+  el.removeAttribute("data-vpip-press");
+  const key = Object.keys(el).find((k) => k.startsWith("__reactProps"));
+  el[key]?.onClick?.({
+    type: "click",
+    target: el,
+    currentTarget: el,
+    nativeEvent: new MouseEvent("click"),
+    preventDefault() {},
+    stopPropagation() {},
+    isPropagationStopped: () => false,
+    isDefaultPrevented: () => false,
+    persist() {},
+  });
+}
